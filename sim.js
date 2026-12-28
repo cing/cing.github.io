@@ -21,8 +21,8 @@
     fCoulomb: 138.935458,      // kJ*nm/(mol*e^2)
     tempStart: 400,            // K
     tempEnd: 300,              // K
-    dropletRadius: 4.8,        // nm (soft harmonic spherical confinement)
-    dropletK: 35.0,            // kJ/(mol*nm^2)
+    dropletRadius: 5.6,        // nm (soft harmonic spherical confinement)
+    dropletK: 18.0,            // kJ/(mol*nm^2)
     hardBoxRadius: 9.0,        // nm (safety clamp only)
     ljCutoff: 1.2,             // nm
     dielectric: 25.0,          // effective implicit-solvent dielectric for Dry MARTINI
@@ -72,17 +72,22 @@
   // - S-S pairs scale epsilon by 0.75 with sigma = 0.43 nm (MARTINI 2.2 rule)
 
   // Effective Dry MARTINI epsilon levels in kJ/mol (at 300 K, kB*T = 2.494 kJ/mol)
+  // Hydrated polar & polar-apolar pairs (W1, W2, R1, IX) use purely repulsive WCA
+  // (truncated at r_min = 2^(1/6)*sigma) to model implicit hydration shells and prevent
+  // irreversible vacuum-like aggregation while keeping hydrophobic folding & transient dimers dynamic.
   const DRY_EPS = {
-    H1: 4.5,   // Strong hydrophobic (C1-C1, C1-C2)
-    H2: 4.1,   // Hydrophobic (C2-C3, C3-C4, aromatic C5-C5)
-    H3: 3.8,   // Beta H-bonding / moderate hydrophobic (Nda-Nda, C4-C5)
-    M1: 3.4,   // Moderate attraction (Nd-Na, N-C4/5)
-    M2: 3.0,   // Mild attraction (N0-N0, N-N, P1-P1)
-    W1: 2.6,   // Weak solvated polar (P2/P3-P, N-P, Q-Q LJ)
-    W2: 2.3,   // Solvated polar-polar (P4/P5-P4/P5, P-Q)
-    R1: 2.0,   // Weak polar-apolar
-    IX: 1.8    // Super-repulsive polar/charged vs strong hydrophobic (sigma = 0.62 nm)
+    H1: 2.8,   // Hydrophobic core (C1-C1, C1-C2) ~1.12 kT
+    H2: 2.4,   // Moderate hydrophobic / aromatic (C2-C3, C4-C5, SC5-SC5) ~0.96 kT
+    H3: 2.2,   // Beta H-bonding / mild hydrophobic (Nda-Nda, C4-C5) ~0.88 kT
+    M1: 1.6,   // Moderate polar H-bond (Nd-Na, N-C5) ~0.64 kT
+    M2: 1.1,   // Mild attraction (N0-N0, N-N, P1-P1) ~0.44 kT
+    W1: 2.0,   // Repulsive-only WCA (hydrated polar)
+    W2: 2.0,   // Repulsive-only WCA (hydrated polar-polar / P-Q)
+    R1: 2.0,   // Repulsive-only WCA (polar-apolar)
+    IX: 2.0    // Repulsive-only WCA (super-repulsive polar/charged vs hydrophobic, sigma = 0.62 nm)
   };
+  const WCA_LEVELS = { W1: true, W2: true, R1: true, IX: true };
+  const TWO_SIXTH = Math.pow(2.0, 1.0 / 6.0);
 
   // Symmetric 18x18 level matrix indexed by BASE_TYPES:
   //  0:P5  1:P4  2:P3  3:P2  4:P1 | 5:Nda 6:Nd  7:Na  8:N0 | 9:C5 10:C4 11:C3 12:C2 13:C1 | 14:Qda 15:Qd 16:Qa 17:Q0
@@ -114,13 +119,13 @@
   // Precomputed 36x36 flat lookup tables (zero regex/string work in force loop!)
   const PAIR_EPS = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
   const PAIR_SIGMA = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
+  const PAIR_RCUT = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
+  const PAIR_RCUT2 = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
   const PAIR_SOFT_R = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
   const PAIR_F_SOFT = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
   const PAIR_F_CUT = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
 
   (function buildPairTables() {
-    const rCut = SIM.ljCutoff;
-    const invRCut = 1.0 / rCut;
     for (let i = 0; i < NUM_BEAD_TYPES; i++) {
       const bi = i >= 18 ? i - 18 : i;
       const smallI = i >= 18;
@@ -135,18 +140,24 @@
           sigma = (smallI && smallJ) ? 0.54 : (smallI || smallJ) ? 0.58 : 0.62;
         } else if (smallI && smallJ) {
           sigma = 0.43;
-          eps *= 0.75; // MARTINI 2.2 S-S scaling
+          if (!WCA_LEVELS[level]) eps *= 0.75; // MARTINI 2.2 S-S scaling
         } else if (smallI || smallJ) {
           sigma = 0.45;
         } else {
           sigma = 0.47;
         }
 
-        // Force magnitude at cutoff rCut: F_lj(r) = 24*eps*(2*(sig/r)^12 - (sig/r)^6)/r
-        const srC = sigma * invRCut;
-        const srC2 = srC * srC;
-        const srC6 = srC2 * srC2 * srC2;
-        const fCut = 24.0 * eps * (2.0 * srC6 * srC6 - srC6) * invRCut;
+        // Purely repulsive WCA for hydrated polar/polar-apolar pairs: cutoff at r_min = 2^(1/6)*sigma (fCut = 0!)
+        const isWca = !!WCA_LEVELS[level];
+        const rCut = isWca ? sigma * TWO_SIXTH : SIM.ljCutoff;
+        const invRCut = 1.0 / rCut;
+        let fCut = 0.0;
+        if (!isWca) {
+          const srC = sigma * invRCut;
+          const srC2 = srC * srC;
+          const srC6 = srC2 * srC2 * srC2;
+          fCut = 24.0 * eps * (2.0 * srC6 * srC6 - srC6) * invRCut;
+        }
 
         // Soft-core onset at rSoft = 0.65 * sigma (continuous repulsive ramp below rSoft)
         const rSoft = 0.65 * sigma;
@@ -159,6 +170,8 @@
         const idx = i * NUM_BEAD_TYPES + j;
         PAIR_EPS[idx] = eps;
         PAIR_SIGMA[idx] = sigma;
+        PAIR_RCUT[idx] = rCut;
+        PAIR_RCUT2[idx] = rCut * rCut;
         PAIR_SOFT_R[idx] = rSoft;
         PAIR_F_SOFT[idx] = fSoft;
         PAIR_F_CUT[idx] = fCut;
@@ -1677,44 +1690,47 @@
       const r = Math.sqrt(r2);
       const invR = r > 1e-10 ? 1.0 / r : 1e10;
 
-      // 1. Force-shifted soft-core Lennard-Jones
-      const sigma = PAIR_SIGMA[pairIdx];
-      const eps = PAIR_EPS[pairIdx];
-      const rSoft = PAIR_SOFT_R[pairIdx];
-      const fCut = PAIR_F_CUT[pairIdx];
-
+      // 1. Force-shifted soft-core Lennard-Jones (or repulsive-only WCA when rCut = 2^(1/6)*sigma)
       let fScalar = 0; // positive = repulsive (pushes A toward -d, B toward +d)
       let energy = 0;
 
-      if (r < rSoft) {
-        // Strictly repulsive linear ramp as r -> 0: |F(r)| = fSoft * (1 + 2*(1 - r/rSoft))
-        const fSoft = PAIR_F_SOFT[pairIdx];
-        const drs = rSoft - r;
-        fScalar = fSoft * (1.0 + 2.0 * drs / rSoft);
-        if (computeEnergy) {
-          const srS = sigma / rSoft;
-          const srS2 = srS * srS;
-          const srS6 = srS2 * srS2 * srS2;
-          const uSoft = 4.0 * eps * (srS6 * srS6 - srS6);
-          const srC = sigma / SIM.ljCutoff;
-          const srC2 = srC * srC;
-          const srC6 = srC2 * srC2 * srC2;
-          const uCut = 4.0 * eps * (srC6 * srC6 - srC6);
-          const uSfAtSoft = (uSoft - uCut) + (rSoft - SIM.ljCutoff) * fCut;
-          energy += uSfAtSoft + fSoft * drs + (fSoft / rSoft) * drs * drs;
-        }
-      } else {
-        const sr = sigma * invR;
-        const sr2 = sr * sr;
-        const sr6 = sr2 * sr2 * sr2;
-        const sr12 = sr6 * sr6;
-        fScalar = 24.0 * eps * (2.0 * sr12 - sr6) * invR - fCut;
-        if (computeEnergy) {
-          const srC = sigma / SIM.ljCutoff;
-          const srC2 = srC * srC;
-          const srC6 = srC2 * srC2 * srC2;
-          const uCut = 4.0 * eps * (srC6 * srC6 - srC6);
-          energy += (4.0 * eps * (sr12 - sr6) - uCut) + (r - SIM.ljCutoff) * fCut;
+      if (r2 < PAIR_RCUT2[pairIdx]) {
+        const sigma = PAIR_SIGMA[pairIdx];
+        const eps = PAIR_EPS[pairIdx];
+        const rSoft = PAIR_SOFT_R[pairIdx];
+        const fCut = PAIR_F_CUT[pairIdx];
+        const rCutP = PAIR_RCUT[pairIdx];
+
+        if (r < rSoft) {
+          // Strictly repulsive linear ramp as r -> 0: |F(r)| = fSoft * (1 + 2*(1 - r/rSoft))
+          const fSoft = PAIR_F_SOFT[pairIdx];
+          const drs = rSoft - r;
+          fScalar = fSoft * (1.0 + 2.0 * drs / rSoft);
+          if (computeEnergy) {
+            const srS = sigma / rSoft;
+            const srS2 = srS * srS;
+            const srS6 = srS2 * srS2 * srS2;
+            const uSoft = 4.0 * eps * (srS6 * srS6 - srS6);
+            const srC = sigma / rCutP;
+            const srC2 = srC * srC;
+            const srC6 = srC2 * srC2 * srC2;
+            const uCut = 4.0 * eps * (srC6 * srC6 - srC6);
+            const uSfAtSoft = (uSoft - uCut) + (rSoft - rCutP) * fCut;
+            energy += uSfAtSoft + fSoft * drs + (fSoft / rSoft) * drs * drs;
+          }
+        } else {
+          const sr = sigma * invR;
+          const sr2 = sr * sr;
+          const sr6 = sr2 * sr2 * sr2;
+          const sr12 = sr6 * sr6;
+          fScalar = 24.0 * eps * (2.0 * sr12 - sr6) * invR - fCut;
+          if (computeEnergy) {
+            const srC = sigma / rCutP;
+            const srC2 = srC * srC;
+            const srC6 = srC2 * srC2 * srC2;
+            const uCut = 4.0 * eps * (srC6 * srC6 - srC6);
+            energy += (4.0 * eps * (sr12 - sr6) - uCut) + (r - rCutP) * fCut;
+          }
         }
       }
 
