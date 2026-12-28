@@ -77,10 +77,16 @@
   void main() {
     vec3 centerView = (uView * vec4(aCenterRad.xyz, 1.0)).xyz;
     float r = aCenterRad.w;
-    // Perspective-safe conservative billboard on front tangent plane of sphere
-    float dist = max(0.5, -centerView.z);
-    float pad = r * (1.18 + 0.55 * (r / dist));
-    vec3 quadView = centerView + vec3(aCorner * pad, r);
+    // True eye-facing billboard on front tangent plane perpendicular to camera-to-sphere ray.
+    // Exact silhouette circle radius on this plane is r * sqrt((d - r) / (d + r)) < r at any screen corner.
+    float d = max(length(centerView), r + 0.05);
+    vec3 toEye = -centerView / d;
+    vec3 ref = abs(toEye.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 right = normalize(cross(ref, toEye));
+    vec3 up = cross(toEye, right);
+
+    float pad = r * 1.08;
+    vec3 quadView = centerView + toEye * r + (right * aCorner.x + up * aCorner.y) * pad;
 
     vCenterView = centerView;
     vRayView = quadView;
@@ -543,8 +549,8 @@
       // Camera state (starts at a flattering 3/4 front view of the skull & glasses)
       this.yaw = 0.28;
       this.pitch = 0.08;
-      this.distance = 13.4;
-      this.targetDistance = 13.4;
+      this.distance = 14.2;
+      this.targetDistance = 14.2;
       this.fovY = 38 * Math.PI / 180;
       this.near = 0.5;
       this.far = 65.0;
@@ -834,14 +840,14 @@
         this._beadColors[i * 3 + 1] = g;
         this._beadColors[i * 3 + 2] = b;
 
-        // Physically proportional MARTINI radii (sigma/2 = 0.235 regular, 0.215 S-bead),
-        // tuned so spheres show rich spacefill packing while white backbone & ring bonds stay readable
+        // Physically proportional MARTINI radii matched to skull SC4/SC5 beads (~0.145 nm),
+        // keeping regular peptide beads, S-ring beads, and skull carbon beads visually consistent
         if (sim.isSmall[i]) {
-          this._beadRadii[i] = 0.168; // S-ring beads (PHE/TYR/TRP/HIS)
+          this._beadRadii[i] = 0.146; // S-ring beads (PHE/TYR/TRP/HIS)
         } else if (sim.isBB[i]) {
-          this._beadRadii[i] = 0.178; // Backbone beads
+          this._beadRadii[i] = 0.156; // Backbone beads
         } else {
-          this._beadRadii[i] = 0.194; // Regular sidechain beads
+          this._beadRadii[i] = 0.166; // Regular sidechain beads
         }
 
         // Pack chain index into alpha channel for inter-chain outline crispness (offset past static IDs)
@@ -859,14 +865,14 @@
           this._bondColors[k * 3] = 0.94;
           this._bondColors[k * 3 + 1] = 0.96;
           this._bondColors[k * 3 + 2] = 0.99;
-          this._bondRadii[k] = 0.072;
+          this._bondRadii[k] = 0.064;
           this._bondTags[k] = 0.95;
         } else {
           // Sidechain covalent connectors tinted slightly lighter than their residue
           this._bondColors[k * 3] = Math.min(1, this._beadColors[bi * 3] * 0.85 + 0.18);
           this._bondColors[k * 3 + 1] = Math.min(1, this._beadColors[bi * 3 + 1] * 0.85 + 0.18);
           this._bondColors[k * 3 + 2] = Math.min(1, this._beadColors[bi * 3 + 2] * 0.85 + 0.18);
-          this._bondRadii[k] = 0.055;
+          this._bondRadii[k] = 0.050;
           this._bondTags[k] = this._beadIds[bi];
         }
       }
