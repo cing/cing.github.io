@@ -522,12 +522,14 @@
       };
 
       // Preallocated instance capacities (grow dynamically only if needed)
-      this.maxSpheres = 512;
-      this.maxCyls = 1024;
+      this.maxSpheres = 1024;
+      this.maxCyls = 2048;
       this.sphereFloats = new Float32Array(this.maxSpheres * 8);
       this.cylFloats = new Float32Array(this.maxCyls * 11);
       this.sphereCount = 0;
       this.cylCount = 0;
+      this.staticSphereCount = 0;
+      this.staticCylCount = 0;
 
       // Static per-bead color/radius cache (rebuilt only on topology change / reseed)
       this._cachedTopologyN = -1;
@@ -538,15 +540,16 @@
       this._bondRadii = new Float32Array(0);
       this._bondTags = new Float32Array(0);
 
-      // Camera state
-      this.yaw = 0.72;
-      this.pitch = 0.22;
-      this.distance = 13.8;
-      this.targetDistance = 13.8;
+      // Camera state (starts at a flattering 3/4 front view of the skull & glasses)
+      this.yaw = 0.28;
+      this.pitch = 0.08;
+      this.distance = 13.4;
+      this.targetDistance = 13.4;
       this.fovY = 38 * Math.PI / 180;
       this.near = 0.5;
       this.far = 65.0;
       this.autoOrbit = true;
+      this._orbitPhase = 0;
       this.isDragging = false;
       this._lastPointerX = 0;
       this._lastPointerY = 0;
@@ -731,21 +734,74 @@
 
     // Build static colors, true MARTINI radii, and bond styling once per reseed
     syncTopology(sim) {
+      const gl = this.gl;
+      const ns = sim.nanostructure;
+      const sN = ns ? ns.nBeads : 0;
+      const sB = ns ? ns.nBonds : 0;
       const N = sim.nBeads;
       const nB = sim.nVisBonds;
+      const totN = sN + N;
+      const totB = sB + nB;
       this._comInitialized = false;
+      this.staticSphereCount = sN;
+      this.staticCylCount = sB;
 
-      if (N > this.maxSpheres) {
-        this.maxSpheres = Math.max(N, this.maxSpheres * 2);
+      if (totN > this.maxSpheres) {
+        this.maxSpheres = Math.max(totN, this.maxSpheres * 2);
         this.sphereFloats = new Float32Array(this.maxSpheres * 8);
-        this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.sphereInstBuf);
-        this.gl.bufferData(this.gl.ARRAY_BUFFER, this.sphereFloats.byteLength, this.gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.sphereInstBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, this.sphereFloats.byteLength, gl.DYNAMIC_DRAW);
       }
-      if (nB > this.maxCyls) {
-        this.maxCyls = Math.max(nB, this.maxCyls * 2);
+      if (totB > this.maxCyls) {
+        this.maxCyls = Math.max(totB, this.maxCyls * 2);
         this.cylFloats = new Float32Array(this.maxCyls * 11);
-        this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.cylInstBuf);
-        this.gl.bufferData(this.gl.ARRAY_BUFFER, this.cylFloats.byteLength, this.gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.cylInstBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, this.cylFloats.byteLength, gl.DYNAMIC_DRAW);
+      }
+
+      // Pack and upload static carbon nanostructure instances ONCE at indices [0..sN-1] and [0..sB-1]
+      if (ns && sN > 0) {
+        const sBuf = this.sphereFloats;
+        const nPos = ns.pos;
+        const nRad = ns.radii;
+        const nCol = ns.colors;
+        const nId = ns.ids;
+        for (let i = 0; i < sN; i++) {
+          const i3 = i * 3;
+          const o = i * 8;
+          sBuf[o] = nPos[i3];
+          sBuf[o + 1] = nPos[i3 + 1];
+          sBuf[o + 2] = nPos[i3 + 2];
+          sBuf[o + 3] = nRad[i];
+          sBuf[o + 4] = nCol[i3];
+          sBuf[o + 5] = nCol[i3 + 1];
+          sBuf[o + 6] = nCol[i3 + 2];
+          sBuf[o + 7] = nId[i];
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.sphereInstBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, sBuf.subarray(0, sN * 8));
+
+        const cBuf = this.cylFloats;
+        const bI = ns.bondI, bJ = ns.bondJ;
+        const bRad = ns.bondRadii, bCol = ns.bondColors, bTag = ns.bondTags;
+        for (let k = 0; k < sB; k++) {
+          const i3 = bI[k] * 3;
+          const j3 = bJ[k] * 3;
+          const o = k * 11;
+          cBuf[o] = nPos[i3];
+          cBuf[o + 1] = nPos[i3 + 1];
+          cBuf[o + 2] = nPos[i3 + 2];
+          cBuf[o + 3] = bRad[k];
+          cBuf[o + 4] = nPos[j3];
+          cBuf[o + 5] = nPos[j3 + 1];
+          cBuf[o + 6] = nPos[j3 + 2];
+          cBuf[o + 7] = bTag[k];
+          cBuf[o + 8] = bCol[k * 3];
+          cBuf[o + 9] = bCol[k * 3 + 1];
+          cBuf[o + 10] = bCol[k * 3 + 2];
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.cylInstBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, cBuf.subarray(0, sB * 11));
       }
 
       this._beadColors = new Float32Array(N * 3);
@@ -788,8 +844,8 @@
           this._beadRadii[i] = 0.194; // Regular sidechain beads
         }
 
-        // Pack chain index into alpha channel for inter-chain outline crispness
-        this._beadIds[i] = ((c % 16) + 1) / 20.0;
+        // Pack chain index into alpha channel for inter-chain outline crispness (offset past static IDs)
+        this._beadIds[i] = ((c % 14) + 4) / 20.0;
       }
 
       this._bondColors = new Float32Array(nB * 3);
@@ -815,48 +871,63 @@
         }
       }
 
-      this.sphereCount = N;
-      this.cylCount = nB;
+      this.sphereCount = totN;
+      this.cylCount = totB;
     }
 
     render(sim, dtSec) {
       const gl = this.gl;
       this.resize();
 
+      const hasAnchor = this.staticSphereCount > 0;
+      const stepDt = Math.min(0.05, dtSec || 0.016);
+
       // Update camera orbit & smooth zoom
       if (this.autoOrbit && !this.isDragging) {
-        this.yaw += 0.045 * Math.min(0.05, dtSec || 0.016);
+        if (hasAnchor) {
+          // Gentle front-facing 3D parallax sway so skull & green glasses always face forward
+          this._orbitPhase += 0.24 * stepDt;
+          this.yaw = 0.18 + 0.48 * Math.sin(this._orbitPhase);
+          this.pitch = 0.07 + 0.06 * Math.sin(this._orbitPhase * 0.7);
+        } else {
+          this.yaw += 0.045 * stepDt;
+        }
       }
       this.distance += (this.targetDistance - this.distance) * 0.14;
 
-      // Smoothly track ensemble center of mass so camera never jitters
+      // Anchor camera on origin when skull nanostructure is present; else smoothly track peptide COM
       const N = sim.nBeads;
       const pos = sim.pos;
-      let sx = 0, sy = 0, sz = 0;
-      for (let i = 0; i < N; i++) {
-        const i3 = i * 3;
-        sx += pos[i3]; sy += pos[i3 + 1]; sz += pos[i3 + 2];
+      let cx = 0, cy = 0, cz = 0;
+      if (!hasAnchor) {
+        let sx = 0, sy = 0, sz = 0;
+        for (let i = 0; i < N; i++) {
+          const i3 = i * 3;
+          sx += pos[i3]; sy += pos[i3 + 1]; sz += pos[i3 + 2];
+        }
+        const invN = N > 0 ? 1.0 / N : 0;
+        const comX = sx * invN, comY = sy * invN, comZ = sz * invN;
+        if (!this._comInitialized) {
+          this._smoothCom[0] = comX; this._smoothCom[1] = comY; this._smoothCom[2] = comZ;
+          this._comInitialized = true;
+        } else {
+          this._smoothCom[0] += (comX - this._smoothCom[0]) * 0.08;
+          this._smoothCom[1] += (comY - this._smoothCom[1]) * 0.08;
+          this._smoothCom[2] += (comZ - this._smoothCom[2]) * 0.08;
+        }
+        cx = this._smoothCom[0]; cy = this._smoothCom[1]; cz = this._smoothCom[2];
       }
-      const invN = N > 0 ? 1.0 / N : 0;
-      const comX = sx * invN, comY = sy * invN, comZ = sz * invN;
-      if (!this._comInitialized) {
-        this._smoothCom[0] = comX; this._smoothCom[1] = comY; this._smoothCom[2] = comZ;
-        this._comInitialized = true;
-      } else {
-        this._smoothCom[0] += (comX - this._smoothCom[0]) * 0.08;
-        this._smoothCom[1] += (comY - this._smoothCom[1]) * 0.08;
-        this._smoothCom[2] += (comZ - this._smoothCom[2]) * 0.08;
-      }
-      const cx = this._smoothCom[0], cy = this._smoothCom[1], cz = this._smoothCom[2];
 
-      // Pack sphere instance buffer (zero allocations)
+      // Pack dynamic peptide sphere instances after static nanostructure slice
+      const sN = this.staticSphereCount;
+      const sB = this.staticCylCount;
       const sBuf = this.sphereFloats;
       const bCol = this._beadColors;
       const bRad = this._beadRadii;
       const bId = this._beadIds;
       for (let i = 0; i < N; i++) {
         const i3 = i * 3;
-        const o = i * 8;
+        const o = (sN + i) * 8;
         sBuf[o] = pos[i3] - cx;
         sBuf[o + 1] = pos[i3 + 1] - cy;
         sBuf[o + 2] = pos[i3 + 2] - cz;
@@ -867,7 +938,7 @@
         sBuf[o + 7] = bId[i];
       }
 
-      // Pack cylinder instance buffer (zero allocations)
+      // Pack dynamic peptide cylinder instances after static nanostructure slice
       const nB = sim.nVisBonds;
       const cBuf = this.cylFloats;
       const vbI = sim.visBondI;
@@ -878,7 +949,7 @@
       for (let k = 0; k < nB; k++) {
         const i3 = vbI[k] * 3;
         const j3 = vbJ[k] * 3;
-        const o = k * 11;
+        const o = (sB + k) * 11;
         cBuf[o] = pos[i3] - cx;
         cBuf[o + 1] = pos[i3 + 1] - cy;
         cBuf[o + 2] = pos[i3 + 2] - cz;
@@ -892,11 +963,11 @@
         cBuf[o + 10] = bondCol[k * 3 + 2];
       }
 
-      // Upload instance data
+      // Upload ONLY the dynamic peptide slice (static skull buffer stays resident on GPU!)
       gl.bindBuffer(gl.ARRAY_BUFFER, this.sphereInstBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, sBuf.subarray(0, N * 8));
+      gl.bufferSubData(gl.ARRAY_BUFFER, sN * 32, sBuf.subarray(sN * 8, (sN + N) * 8));
       gl.bindBuffer(gl.ARRAY_BUFFER, this.cylInstBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, cBuf.subarray(0, nB * 11));
+      gl.bufferSubData(gl.ARRAY_BUFFER, sB * 44, cBuf.subarray(sB * 11, (sB + nB) * 11));
 
       // Compute View & Projection matrices
       const aspect = this.width / this.height;
@@ -934,19 +1005,19 @@
       gl.clearBufferfv(gl.COLOR, 1, [0.5, 0.5, 1.0, 0]);
       gl.clearBufferfv(gl.DEPTH, 0, [1.0]);
 
-      // Draw instanced spheres
+      // Draw instanced spheres (static nanostructure + dynamic peptides in 1 call)
       gl.useProgram(this.sphereProg);
       gl.uniformMatrix4fv(this.uSphere.view, false, this.viewMat);
       gl.uniformMatrix4fv(this.uSphere.proj, false, this.projMat);
       gl.bindVertexArray(this.sphereVao);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, N);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, sN + N);
 
-      // Draw instanced cylinders
+      // Draw instanced cylinders (static carbon cage + peptide bonds in 1 call)
       gl.useProgram(this.cylProg);
       gl.uniformMatrix4fv(this.uCyl.view, false, this.viewMat);
       gl.uniformMatrix4fv(this.uCyl.proj, false, this.projMat);
       gl.bindVertexArray(this.cylVao);
-      gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, nB);
+      gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, sB + nB);
 
       // ─── PASS 2: Half-Resolution SSAO ───
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoFbo);

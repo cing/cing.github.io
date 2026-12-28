@@ -1,8 +1,9 @@
 (function () {
   "use strict";
 
-  const { MartiniSimulation, SIM } = window.MartiniSim;
+  const { MartiniSimulation, SIM, BEAD_TYPE_INDEX } = window.MartiniSim;
   const { MolRenderer, CHAIN_PALETTE } = window.MolRendererModule;
+  const { buildCarbonSkullWithGreenGlasses } = window.NanostructureModule;
 
   const el = {
     canvas: document.getElementById("viewport"),
@@ -203,7 +204,8 @@
 
     pickAccentColor();
     const initialSeed = (Math.floor(Math.random() * 0x7fffffff) + 1) >>> 0;
-    state.sim = new MartiniSimulation(initialSeed);
+    const skullNanostructure = buildCarbonSkullWithGreenGlasses(BEAD_TYPE_INDEX);
+    state.sim = new MartiniSimulation(initialSeed, skullNanostructure);
     state.renderer = new MolRenderer(el.canvas);
     state.renderer.syncTopology(state.sim);
 
