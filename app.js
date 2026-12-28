@@ -189,7 +189,7 @@
       if (state.running) {
         setStatus(
           fpsInt > 0
-            ? `Dry MARTINI 2.2 · ${fpsInt} FPS · ${tempInt} K`
+            ? `Dry MARTINI 3 · ${fpsInt} FPS · ${tempInt} K`
             : "Simulating protein dynamics..."
         );
       }

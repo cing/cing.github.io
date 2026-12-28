@@ -840,14 +840,15 @@
         this._beadColors[i * 3 + 1] = g;
         this._beadColors[i * 3 + 2] = b;
 
-        // Physically proportional MARTINI radii matched to skull SC4/SC5 beads (~0.145 nm),
-        // keeping regular peptide beads, S-ring beads, and skull carbon beads visually consistent
-        if (sim.isSmall[i]) {
-          this._beadRadii[i] = 0.146; // S-ring beads (PHE/TYR/TRP/HIS)
-        } else if (sim.isBB[i]) {
-          this._beadRadii[i] = 0.156; // Backbone beads
+        // Authentic MARTINI 3 3-tier bead radii (Regular 4:1, Small 3:1, Tiny 2:1)
+        // matched harmoniously to the skull's SC5 (~0.149 nm) & TC5 glasses (~0.125 nm) beads
+        const sc = sim.sizeClass ? sim.sizeClass[i] : (sim.isSmall[i] ? 1 : 0);
+        if (sc === 2) {
+          this._beadRadii[i] = 0.118; // Tiny (T) beads: PHE/TYR/TRP/HIS aromatic rings (sigma = 0.34 nm)
+        } else if (sc === 1) {
+          this._beadRadii[i] = sim.isBB[i] ? 0.142 : 0.146; // Small (S) beads: GLY/PRO BB, VAL/SER/THR/ASP/LYS/ARG (sigma = 0.41 nm)
         } else {
-          this._beadRadii[i] = 0.166; // Regular sidechain beads
+          this._beadRadii[i] = sim.isBB[i] ? 0.156 : 0.166; // Regular (R) beads: BB, LEU/ILE/MET/GLU/GLN (sigma = 0.47 nm)
         }
 
         // Pack chain index into alpha channel for inter-chain outline crispness (offset past static IDs)
@@ -868,11 +869,13 @@
           this._bondRadii[k] = 0.064;
           this._bondTags[k] = 0.95;
         } else {
-          // Sidechain covalent connectors tinted slightly lighter than their residue
+          // Sidechain covalent connectors (sleeker sticks on Tiny aromatic rings for crisp ring silhouettes)
+          const bj = sim.visBondJ[k];
+          const isTinyBond = sim.sizeClass && (sim.sizeClass[bi] === 2 || sim.sizeClass[bj] === 2);
           this._bondColors[k * 3] = Math.min(1, this._beadColors[bi * 3] * 0.85 + 0.18);
           this._bondColors[k * 3 + 1] = Math.min(1, this._beadColors[bi * 3 + 1] * 0.85 + 0.18);
           this._bondColors[k * 3 + 2] = Math.min(1, this._beadColors[bi * 3 + 2] * 0.85 + 0.18);
-          this._bondRadii[k] = 0.050;
+          this._bondRadii[k] = isTinyBond ? 0.042 : 0.050;
           this._bondTags[k] = this._beadIds[bi];
         }
       }
