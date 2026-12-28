@@ -1,22 +1,22 @@
 # cing.net — Protein Dynamics Homepage
 
-A personal homepage that doubles as a real-time coarse-grained protein dynamics simulation. Six peptide fragments fold and interact through Langevin dynamics using the MARTINI 2.2 forcefield, rendered live in the browser using [Mol\*](https://molstar.org/).
+A personal homepage that doubles as a real-time coarse-grained protein dynamics simulation. Six peptide fragments fold and interact through BAOAB Langevin dynamics using a Dry MARTINI 2.2 forcefield, rendered live in the browser at 60+ FPS with a zero-dependency WebGL2 illustrative renderer.
 
 **Live:** [cing.net](https://cing.net)
 
 ## How It Works
 
-The simulation runs entirely client-side with no backend. A single-file physics engine (`app.js`, ~1800 lines) drives the dynamics:
+The simulation runs entirely client-side with zero external dependencies or build steps:
 
-1. **Peptide fragments** — 6 chains of 15–25 residues each, drawn from all 20 standard amino acids with weighted natural abundance. Each residue is mapped to MARTINI 2.2 coarse-grained beads (backbone BB + sidechain SC1–SC4). Each chain is assigned secondary structure motifs (helix, beta sheet, or coil).
+1. **Peptide motifs (`sim.js`)** — 6 chains of 16–26 residues drawn from all 20 standard amino acids mapped to MARTINI 2.2 coarse-grained beads (backbone `BB` + sidechains `SC1–SC4`), with zwitterionic termini (`Qd`/`Qa`) and biologically realistic amphipathic α-helix, helix-turn-helix, and β-hairpin motifs initialized with steepest-descent energy minimization.
 
-2. **MARTINI 2.2 (Dry) forcefield** — Uses real physical units (nm, kJ/mol, ps, K). Bonded interactions include harmonic springs, angle bending, and proper cosine dihedrals with SS-dependent backbone parameters (helix: constraint bonds at 0.31 nm, 96° angles, strong dihedrals; beta: 0.35 nm bonds, 134° angles; coil: 0.35 nm bonds, 127° angles). Non-bonded interactions use the full MARTINI 18×18 bead-type Lennard-Jones interaction matrix (epsilon levels O through IX, scaled ×0.88 for implicit solvent) plus screened Coulomb (ε_r=15) for charged beads. Intramolecular non-bonded pairs use WCA (repulsive-only LJ) to prevent chain collapse; intermolecular pairs use full 12-6 LJ for hydrophobic association.
+2. **Dry MARTINI 2.2 forcefield (`sim.js`)** — Native GROMACS/MARTINI physical units (`nm`, `kJ/mol`, `ps`, `amu`, `K`) with true bead masses (`72 amu` standard, `45 amu` S-ring beads) and a `0.020 ps` timestep. Includes harmonic bonds, mass-weighted SHAKE/RATTLE constraints, G96 cosine-harmonic angles (including `BB–BB–SC1` sidechain orientation), right-handed IUPAC proper dihedrals, aromatic planarity improper dihedrals, a precomputed 36×36 Dry MARTINI implicit-solvent Lennard-Jones table (force-shifted with soft-core repulsion and S–S scaling, active both intra- and intermolecularly for genuine hydrophobic collapse and oligomerization), force-shifted Debye–Hückel screened electrostatics, and soft spherical droplet confinement. All force loops run over flat TypedArray SoA buffers with a zero-allocation cell linked-list.
 
-3. **Langevin dynamics** — Temperature anneals from 400 K to 300 K over 6000 cycles. SHAKE-like constraints enforce helical backbone bond lengths and aromatic ring geometries. Soft-core LJ linearization prevents numerical blowup from bead overlap.
+3. **BAOAB Langevin dynamics (`sim.js`)** — Symplectic BAOAB thermostatting anneals from 400 K to 300 K, preserving kinetic equipartition and smooth peptide diffusion.
 
-4. **Mol\* rendering** — Each frame, CG bead positions are serialized to PDB format (BB→CA, SC1→CB, SC2→CG, etc., nm→Å), loaded into Mol\*, and rendered as spacefill spheres with per-chain N→C gradient coloring. The camera is locked and all Mol\* UI is hidden for a clean fullscreen look.
+4. **Custom WebGL2 illustrative renderer (`renderer.js`)** — Ray-casted instanced sphere and cylinder impostors with exact perspective `gl_FragDepth`, physically proportional regular/S-bead radii, white backbone and tinted sidechain bond cylinders, per-chain N→C gradient colors, half-resolution SSAO with bilateral edge-preserving blur, and David Goodsell–inspired screen-space ink outlines in 4 draw calls per frame.
 
-5. **Adaptive frame rate** — Render interval adjusts dynamically based on draw time. A real-time FPS counter is shown in the status bar.
+5. **Interactive VSync loop (`app.js`)** — `requestAnimationFrame` with a fixed-timestep physics accumulator, interactive drag-to-orbit and scroll-to-zoom camera, and real-time FPS/temperature readout.
 
 ## Running Locally
 
@@ -32,39 +32,19 @@ python3 -m http.server 4173
 | Input | Action |
 |-------|--------|
 | **Pause** button / `Space` | Toggle simulation |
-| **Reseed** button / `R` | Regenerate all fragments with a new random seed |
-
-## Benchmarking
-
-```bash
-node scripts/benchmark-node.mjs
-```
-
-Uses Chrome DevTools Protocol to run headless performance benchmarks. Configurable via environment variables:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | `4173` | Local server port |
-| `DURATION_MS` | `12000` | Benchmark duration |
-| `SAMPLE_MS` | `500` | Sampling interval |
+| **Reseed** button / `R` | Regenerate all peptides with a new random seed |
+| **Drag** canvas | Orbit camera around the peptide ensemble |
+| **Scroll** canvas | Zoom in / out |
 
 ## Architecture
 
 ```
-index.html          CDN fallback loader (jsDelivr → unpkg → local vendor)
-app.js              Simulation engine (IIFE)
-├── SIM             MARTINI-unit physics parameters (nm, kJ/mol, ps, K)
-├── MARTINI_RESIDUES  All 20 amino acids with CG bead topologies
-├── INTERACTION_MATRIX  18×18 MARTINI bead-type LJ epsilon levels
-├── BB_PARAMS       SS-dependent backbone bonded parameters
-├── makeFragment()  Chain construction with bead placement + topology
-├── computeForces() Bonded + LJ (WCA intra / full inter) + Coulomb + walls
-├── integrateSubstep()  Langevin integrator + SHAKE bond constraints
-├── buildPdb()      Serialize CG beads → PDB string (nm → Å)
-├── draw()          Load PDB into Mol*, apply spacefill + gradient colors
-└── loop()          Main loop: integrate → draw → repeat
-styles.css          HUD overlay styling
-vendor/molstar.*    Local Mol* fallback
+index.html    Page layout and script loader (zero external dependencies)
+sim.js        Dry MARTINI 2.2 SoA physics engine + BAOAB integrator
+renderer.js   Custom WebGL2 ray-casted sphere/cylinder + SSAO/outline renderer
+app.js        requestAnimationFrame loop, HUD controls, and window.__simDebug
+styles.css    HUD overlay styling
+assets/       Avatar and favicon
 ```
 
 ## Deployment
