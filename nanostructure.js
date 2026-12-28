@@ -3,8 +3,11 @@
 
   // ─── 3D Fullerene-Style Carbon Skull with Polygonal Green Glasses ───
   // Anchored at the origin (0, 0, 0) in MARTINI nm coordinates.
-  // Built via analytical SDF + hollow orbital/nasal/mouth cutouts +
-  // tangential surface relaxation + covalent sp2 cage bonds.
+  // Combines:
+  //  - Cranium + cheekbones + zygomatic arches via SDF surface relaxation with hollow orbits & nasal cavity
+  //  - Explicit symmetric 3D carbon-cage mandible (chin, jaw body, gonial angles, ascending rami)
+  //  - Symmetric upper & lower teeth arches along the alveolar horseshoe
+  //  - Signature crown-panto octagonal green glasses
 
   function clamp(x, lo, hi) { return x < lo ? lo : x > hi ? hi : x; }
   function mix(a, b, t) { return a + (b - a) * t; }
@@ -38,54 +41,66 @@
     return Math.hypot(pax - bax * h, pay - bay * h, paz - baz * h) - r;
   }
 
-  function sdfSkullShell(x, y, z) {
+  // Upper cranium + cheekbones + maxilla (mandible is sculpted explicitly below for crispness!)
+  function sdfCranium(x, y, z) {
     const ax = Math.abs(x);
 
     // Rounded cranial vault
-    let d = sdEllipsoid(x, y, z, 0, 0.58, -0.22, 1.44, 1.38, 1.58);
+    let d = sdEllipsoid(x, y, z, 0, 0.60, -0.24, 1.44, 1.36, 1.56);
 
-    // Brow ridge & cheekbones (zygomatic arches)
-    const brow = sdCapsule(x, y, z, -0.90, 0.52, 1.08, 0.90, 0.52, 1.08, 0.25);
-    const cheek = sdEllipsoid(ax, y, z, 0.96, -0.16, 0.86, 0.36, 0.28, 0.36);
-    const zygo = sdCapsule(ax, y, z, 1.02, -0.16, 0.72, 1.24, -0.12, -0.22, 0.15);
+    // Brow ridge & prominent cheekbones (zygomatic arches)
+    const brow = sdCapsule(x, y, z, -0.88, 0.54, 1.08, 0.88, 0.54, 1.08, 0.25);
+    const cheek = sdEllipsoid(ax, y, z, 0.96, -0.14, 0.86, 0.36, 0.27, 0.35);
+    const zygo = sdCapsule(ax, y, z, 1.02, -0.15, 0.72, 1.24, -0.10, -0.22, 0.15);
     d = smoothMin(d, brow, 0.22);
     d = smoothMin(d, smoothMin(cheek, zygo, 0.14), 0.18);
 
-    // Maxilla (upper jaw)
-    const maxilla = sdEllipsoid(x, y, z, 0, -0.70, 0.88, 0.76, 0.40, 0.64);
+    // Upper jaw / maxilla (ends cleanly above upper teeth arch)
+    const maxilla = sdEllipsoid(x, y, z, 0, -0.58, 0.88, 0.78, 0.34, 0.62);
     d = smoothMin(d, maxilla, 0.14);
 
-    // Mandible (lower jaw + chin + ramus)
-    const chin = sdEllipsoid(x, y, z, 0, -1.46, 0.94, 0.54, 0.28, 0.40);
-    const jawArm = sdCapsule(ax, y, z, 0.48, -1.40, 0.84, 1.04, -0.96, 0.10, 0.18);
-    const jawRamus = sdCapsule(ax, y, z, 1.04, -0.96, 0.10, 1.08, -0.24, -0.12, 0.16);
-    const mandible = smoothMin(chin, smoothMin(jawArm, jawRamus, 0.14), 0.16);
-    d = smoothMin(d, mandible, 0.10);
-
-    // Temporal / sub-zygomatic pinch for unmistakable skull hourglass profile
-    const pinch = sdEllipsoid(ax, y, z, 1.05, -0.68, 0.35, 0.42, 0.36, 0.48);
+    // Sub-zygomatic hollow for classic hourglass skull cheek contour
+    const pinch = sdEllipsoid(ax, y, z, 1.05, -0.62, 0.36, 0.44, 0.36, 0.50);
     d = smoothMax(d, -pinch, 0.08);
+
+    // Trim cleanly below the upper alveolar margin (y = -0.84) so mandible sits cleanly below
+    const trimPlane = -0.84 - y;
+    d = smoothMax(d, trimPlane, 0.08);
     return d;
   }
 
-  function isSkullCutout(x, y, z) {
+  // Scale factor (1.18x) so MARTINI-scale SC4 carbon beads (~0.144 nm) sit on a crisp fullerene lattice (~0.39 nm)
+  const SKULL_SCALE = 1.18;
+
+  // Full skull SDF (cranium + mandible) in world nm coordinates (used by sim.js for clash-free initial placement)
+  function sdfFullSkull(wx, wy, wz) {
+    const x = wx / SKULL_SCALE, y = wy / SKULL_SCALE, z = wz / SKULL_SCALE;
     const ax = Math.abs(x);
-    if (z > 0.35) {
+    let d = sdfCranium(x, y, z);
+    const chin = sdEllipsoid(x, y, z, 0, -1.38, 0.92, 0.62, 0.34, 0.44);
+    const jawBody = sdCapsule(ax, y, z, 0.46, -1.36, 0.86, 0.94, -1.08, 0.10, 0.24);
+    const jawRamus = sdCapsule(ax, y, z, 0.94, -1.08, 0.10, 1.04, -0.26, -0.12, 0.22);
+    const mandible = smoothMin(chin, smoothMin(jawBody, jawRamus, 0.16), 0.18);
+    return Math.min(d, mandible) * SKULL_SCALE;
+  }
+
+  function isCraniumCutout(x, y, z) {
+    const ax = Math.abs(x);
+    if (z > 0.32) {
       // Hollow orbital eye sockets
-      const ex = (ax - 0.54) / 0.40;
-      const ey = (y - 0.10) / 0.34;
+      const ex = (ax - 0.54) / 0.41;
+      const ey = (y - 0.12) / 0.34;
       if (ex * ex + ey * ey < 1.0) return true;
 
       // Inverted-triangle piriform nasal cavity
-      if (y < -0.12 && y > -0.64 && z > 0.75) {
-        const t = (-0.12 - y) / 0.52;
-        const halfW = 0.07 + 0.21 * Math.sin(t * Math.PI * 0.82);
+      if (y < -0.10 && y > -0.62 && z > 0.72) {
+        const t = (-0.10 - y) / 0.52;
+        const halfW = 0.06 + 0.21 * Math.sin(t * Math.PI * 0.82);
         if (ax < halfW) return true;
       }
-
-      // Open mouth slot between upper & lower teeth
-      if (y < -0.95 && y > -1.18 && ax < 0.60 && z > 0.72) return true;
     }
+    // Cut open bottom underside of maxilla so cranium doesn't form a flat lid above the mouth
+    if (y < -0.76 && z > 0.25) return true;
     return false;
   }
 
@@ -114,16 +129,14 @@
     const minInitDist2 = (spacing * 0.72) * (spacing * 0.72);
     const goldenAngle = Math.PI * (3.0 - Math.sqrt(5.0));
 
-    // Fast deterministic Fibonacci-sphere seeding projected directly onto SDF = 0 (~25 ms vs 1000 ms!)
-    const nSeeds = Math.floor(targetCount * 2.1);
+    const nSeeds = Math.floor(targetCount * 2.2);
     for (let s = 0; s < nSeeds && pts.length < targetCount; s++) {
       const u = 1.0 - (2.0 * (s + 0.5)) / nSeeds;
       const rHoriz = Math.sqrt(Math.max(0, 1.0 - u * u));
       const theta = s * goldenAngle + (rng() - 0.5) * 0.08;
-      // Start near approximate ellipsoidal bounding shell of the skull
-      let x = rHoriz * Math.cos(theta) * 1.45;
-      let y = u * 1.65 + 0.05;
-      let z = rHoriz * Math.sin(theta) * 1.55 - 0.05;
+      let x = rHoriz * Math.cos(theta) * 1.46;
+      let y = u * 1.45 + 0.35;
+      let z = rHoriz * Math.sin(theta) * 1.56 - 0.12;
 
       for (let it = 0; it < 7; it++) {
         const d = sdf(x, y, z);
@@ -142,7 +155,6 @@
       if (ok) pts.push([x, y, z]);
     }
 
-    // Light tangential repulsive relaxation on isosurface for uniform fullerene-like spacing
     const rRep = spacing * 1.15;
     const rRep2 = rRep * rRep;
     for (let iter = 0; iter < 14; iter++) {
@@ -212,6 +224,133 @@
       }
     }
     return pairs;
+  }
+
+  // Explicit symmetric 3D carbon-truss mandible + alveolar teeth arches
+  // Looks crisp, solid, and anatomical from front, 3/4, and side profile!
+  function appendSculptedJawAndTeeth(beadsTmp, bondsTmp, sc4Idx) {
+    // Helper: add bead & return index
+    function addBead(x, y, z, radius, shade) {
+      const idx = beadsTmp.length;
+      beadsTmp.push({
+        x, y, z, radius,
+        r: shade * 0.94, g: shade * 0.97, b: shade * 1.03,
+        id: 0.05,
+        typeIdx: sc4Idx
+      });
+      return idx;
+    }
+    function addBond(i, j, radius, shade) {
+      bondsTmp.push({
+        i, j, radius,
+        r: shade * 0.93, g: shade * 0.96, b: shade * 1.04,
+        tag: 0.05
+      });
+    }
+
+    // 1. Upper alveolar arch + crisp upper teeth (9 stations along U-arch from left molar -> incisors -> right molar)
+    const upperGum = [];
+    const upperToothTip = [];
+    const nArch = 9;
+    for (let k = 0; k < nArch; k++) {
+      const u = (k / (nArch - 1)) * 2 - 1; // -1..+1
+      const ang = u * 1.18;                // horseshoe angle
+      const x = Math.sin(ang) * 0.72;
+      const z = 0.64 + Math.cos(ang) * 0.62;
+      const yGum = -0.76 + 0.04 * u * u;
+      const yTip = -0.95 + 0.03 * u * u;
+
+      upperGum.push(addBead(x, yGum, z, 0.116, 0.46));
+      // Teeth on the front 7 positions (skip far-back molar gums)
+      if (k >= 1 && k <= nArch - 2) {
+        const tipIdx = addBead(x * 0.98, yTip, z + 0.01, 0.094, 0.64);
+        upperToothTip.push({ k, idx: tipIdx });
+        addBond(upperGum[k], tipIdx, 0.036, 0.54);
+      }
+    }
+    for (let k = 0; k < nArch - 1; k++) addBond(upperGum[k], upperGum[k + 1], 0.042, 0.34);
+
+    // 2. Sculpted Mandible: 3 parallel 3D carbon rails (upper alveolar rim, outer cheek/chin crest, lower chin/jaw border)
+    // Sweeps continuously: left ramus top -> left jaw angle -> chin -> right jaw angle -> right ramus top
+    // Define half-profile control stations (mirrored cleanly for perfect bilateral symmetry!)
+    // Station format: [x, yTop, zTop, yBot, zBot, widthOffset]
+    const halfStations = [
+      // Chin symphysis (centerline x = 0)
+      [0.00, -1.16, 1.19, -1.52, 1.12],
+      [0.24, -1.15, 1.15, -1.50, 1.07],
+      [0.48, -1.13, 1.02, -1.44, 0.94],
+      [0.68, -1.09, 0.80, -1.36, 0.72],
+      [0.83, -1.04, 0.52, -1.27, 0.45],
+      // Crisp gonial jaw angle (classic strong skull corner!)
+      [0.92, -0.96, 0.22, -1.16, 0.14],
+      // Ascending mandibular ramus rising cleanly to TMJ behind zygomatic arch
+      [0.97, -0.70, 0.14, -0.82, -0.06],
+      [1.01, -0.44, 0.06, -0.50, -0.14],
+      [1.03, -0.22, -0.04, -0.24, -0.18]
+    ];
+
+    // Assemble full left-to-right station sequence
+    const fullStations = [];
+    for (let i = halfStations.length - 1; i >= 1; i--) {
+      const s = halfStations[i];
+      fullStations.push([-s[0], s[1], s[2], s[3], s[4]]);
+    }
+    for (let i = 0; i < halfStations.length; i++) {
+      fullStations.push(halfStations[i]);
+    }
+
+    const topRail = [];
+    const midRail = [];
+    const botRail = [];
+    const nSt = fullStations.length;
+
+    for (let i = 0; i < nSt; i++) {
+      const [x, yT, zT, yB, zB] = fullStations[i];
+      // Slight shading gradient (brighter on prominent chin & jaw ridge, darker toward back ramus)
+      const frontFactor = clamp((zT + 0.2) / 1.4, 0, 1);
+      const shadeT = 0.37 + 0.12 * frontFactor;
+      const shadeB = 0.34 + 0.13 * frontFactor;
+
+      const ti = addBead(x, yT, zT, 0.118, shadeT);
+      const bi = addBead(x * 0.97, yB, zB, 0.122, shadeB);
+      topRail.push(ti);
+      botRail.push(bi);
+
+      // Middle sculpted jaw-body rail gives solid 3D fullness along the chin and body
+      const mx = x * 1.03;
+      const my = 0.5 * (yT + yB);
+      const mz = 0.5 * (zT + zB) + 0.05 * frontFactor;
+      const mi = addBead(mx, my, mz, 0.118, shadeT * 0.98);
+      midRail.push(mi);
+
+      // Vertical truss struts connecting top -> mid -> bottom rails
+      addBond(ti, mi, 0.036, 0.30);
+      addBond(mi, bi, 0.036, 0.30);
+    }
+
+    // Longitudinal & diagonal carbon-cage cross-bracing along the entire jawbone
+    for (let i = 0; i < nSt - 1; i++) {
+      addBond(topRail[i], topRail[i + 1], 0.038, 0.32);
+      addBond(midRail[i], midRail[i + 1], 0.038, 0.30);
+      addBond(botRail[i], botRail[i + 1], 0.040, 0.30);
+      // Alternating fullerene-style diagonal braces
+      if (i % 2 === 0) {
+        addBond(topRail[i], midRail[i + 1], 0.032, 0.26);
+        addBond(midRail[i], botRail[i + 1], 0.032, 0.26);
+      } else {
+        addBond(midRail[i], topRail[i + 1], 0.032, 0.26);
+        addBond(botRail[i], midRail[i + 1], 0.032, 0.26);
+      }
+    }
+
+    // 3. Lower teeth row rising cleanly from the front 7 jaw stations (center index = halfStations.length - 1 = 8)
+    const centerIdx = halfStations.length - 1;
+    for (let d = -3; d <= 3; d++) {
+      const si = centerIdx + d;
+      const [x, yT, zT] = fullStations[si];
+      const toothIdx = addBead(x * 0.97, yT + 0.13, zT + 0.01, 0.090, 0.61);
+      addBond(topRail[si], toothIdx, 0.032, 0.50);
+    }
   }
 
   // Crown-panto octagonal glasses frames matching portrait geometry
@@ -288,15 +427,15 @@
     const beadsTmp = [];
     const bondsTmp = [];
 
-    // 1. Carbon fullerene skull shell
-    const pts = sampleCarbonSurface(sdfSkullShell, isSkullCutout, 470, 0.33, 2026);
-    const cageBonds = buildCageBonds(pts, isSkullCutout, 0.45, 4);
+    // 1. Cranium + cheekbones + maxilla carbon fullerene cage
+    const pts = sampleCarbonSurface(sdfCranium, isCraniumCutout, 360, 0.33, 2026);
+    const cageBonds = buildCageBonds(pts, isCraniumCutout, 0.46, 4);
     for (let i = 0; i < pts.length; i++) {
       const [x, y, z] = pts[i];
       const c = z > 0.2 ? 0.45 : 0.36;
       beadsTmp.push({
         x, y, z,
-        radius: 0.112,
+        radius: 0.126,
         r: c * 0.94, g: c * 0.97, b: c * 1.03,
         id: 0.05,
         typeIdx: sc4Idx
@@ -318,11 +457,11 @@
       for (let k = 0; k < nRim; k++) {
         const ang = (k / nRim) * Math.PI * 2;
         const rx = side * 0.54 + Math.cos(ang) * 0.41;
-        const ry = 0.10 + Math.sin(ang) * 0.35;
-        const rz = 1.24 - 0.20 * (rx * rx * 0.5 + (ry - 0.10) * (ry - 0.10));
+        const ry = 0.12 + Math.sin(ang) * 0.35;
+        const rz = 1.24 - 0.20 * (rx * rx * 0.5 + (ry - 0.12) * (ry - 0.12));
         beadsTmp.push({
           x: rx, y: ry, z: rz,
-          radius: 0.088,
+          radius: 0.104,
           r: 0.54, g: 0.57, b: 0.62,
           id: 0.05,
           typeIdx: sc4Idx
@@ -338,41 +477,17 @@
       }
     }
 
-    // 3. Carbon teeth columns across mouth slot
-    for (let tx = -0.45; tx <= 0.46; tx += 0.18) {
-      const tz = 1.22 - 0.52 * tx * tx;
-      const topIdx = beadsTmp.length;
-      beadsTmp.push({
-        x: tx, y: -0.94, z: tz,
-        radius: 0.078,
-        r: 0.58, g: 0.61, b: 0.66,
-        id: 0.05,
-        typeIdx: sc4Idx
-      });
-      const botIdx = beadsTmp.length;
-      beadsTmp.push({
-        x: tx, y: -1.18, z: tz - 0.02,
-        radius: 0.078,
-        r: 0.54, g: 0.57, b: 0.62,
-        id: 0.05,
-        typeIdx: sc4Idx
-      });
-      bondsTmp.push({
-        i: topIdx, j: botIdx,
-        radius: 0.032,
-        r: 0.46, g: 0.49, b: 0.54,
-        tag: 0.05
-      });
-    }
+    // 3. Explicit sculpted symmetric mandible + upper/lower teeth arches
+    appendSculptedJawAndTeeth(beadsTmp, bondsTmp, sc4Idx);
 
     // 4. Polygonal green glasses (emerald/mint sp2 aromatic carbon frames)
     const gOffset = beadsTmp.length;
-    const glasses = buildPolygonalGlasses(0.12, 1.50, -0.18, 1.38);
+    const glasses = buildPolygonalGlasses(0.14, 1.50, -0.18, 1.38);
     for (let k = 0; k < glasses.beads.length; k++) {
       const [x, y, z] = glasses.beads[k];
       beadsTmp.push({
         x, y, z,
-        radius: 0.088,
+        radius: 0.106,
         r: 0.19, g: 0.84, b: 0.66, // vibrant emerald-mint green (#30d6a8)
         id: 0.14,
         typeIdx: sc5Idx
@@ -400,12 +515,15 @@
     let maxR = 0;
     for (let i = 0; i < nBeads; i++) {
       const b = beadsTmp[i];
-      pos[i * 3] = b.x; pos[i * 3 + 1] = b.y; pos[i * 3 + 2] = b.z;
-      radii[i] = b.radius;
+      const wx = b.x * SKULL_SCALE;
+      const wy = b.y * SKULL_SCALE;
+      const wz = b.z * SKULL_SCALE;
+      pos[i * 3] = wx; pos[i * 3 + 1] = wy; pos[i * 3 + 2] = wz;
+      radii[i] = b.radius * SKULL_SCALE; // ~0.148 nm cranium/jaw, ~0.125 nm glasses (matches MARTINI S-beads!)
       colors[i * 3] = b.r; colors[i * 3 + 1] = b.g; colors[i * 3 + 2] = b.b;
       ids[i] = b.id;
       typeIdx[i] = b.typeIdx;
-      const r = Math.hypot(b.x, b.y, b.z);
+      const r = Math.hypot(wx, wy, wz);
       if (r > maxR) maxR = r;
     }
 
@@ -419,7 +537,7 @@
       const bd = bondsTmp[k];
       bondI[k] = bd.i;
       bondJ[k] = bd.j;
-      bondRadii[k] = bd.radius;
+      bondRadii[k] = bd.radius * SKULL_SCALE;
       bondColors[k * 3] = bd.r;
       bondColors[k * 3 + 1] = bd.g;
       bondColors[k * 3 + 2] = bd.b;
@@ -441,7 +559,7 @@
       bondRadii,
       bondColors,
       bondTags,
-      sdf: sdfSkullShell
+      sdf: sdfFullSkull
     };
   }
 
