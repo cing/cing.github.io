@@ -21,7 +21,7 @@
     fCoulomb: 138.935458,      // kJ*nm/(mol*e^2)
     tempStart: 400,            // K
     tempEnd: 300,              // K
-    dropletRadius: 6.0,        // nm (soft harmonic spherical confinement)
+    dropletRadius: 6.6,        // nm (soft harmonic spherical confinement)
     dropletK: 18.0,            // kJ/(mol*nm^2)
     carbonAttractionScale: 0.45, // balances denser fullerene lattice for reversible pi-stacking
     hardBoxRadius: 9.5,        // nm (safety clamp only)

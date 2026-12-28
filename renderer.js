@@ -549,8 +549,8 @@
       // Camera state (starts at a flattering 3/4 front view of the skull & glasses)
       this.yaw = 0.28;
       this.pitch = 0.08;
-      this.distance = 14.2;
-      this.targetDistance = 14.2;
+      this.distance = 15.6;
+      this.targetDistance = 15.6;
       this.fovY = 38 * Math.PI / 180;
       this.near = 0.5;
       this.far = 65.0;
