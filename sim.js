@@ -9,20 +9,21 @@
   // Exact unit identity: 1 kJ / (mol * nm * amu) = 1 nm / ps^2
 
   const SIM = {
-    fragmentCount: 6,
+    fragmentCount: 8,
     minResidues: 16,
-    maxResidues: 26,
+    maxResidues: 24,
     substepsPerFrame: 8,       // 8 * 0.015 ps = 0.12 ps simulated per 60Hz frame (~7.2 ps/s)
     totalAnnealCycles: 1200,   // ~20s at 60 FPS: 400 K -> 300 K
-    initialSpread: 4.2,        // nm
+    initialSpread: 4.8,        // nm
     dt: 0.015,                 // ps (stable for stiff helical dihedrals & 45 amu S-beads)
     gamma: 1.5,                // 1/ps Langevin friction (smooth implicit-solvent damping)
     kB: 0.008314462618,        // kJ/(mol*K)
     fCoulomb: 138.935458,      // kJ*nm/(mol*e^2)
     tempStart: 400,            // K
     tempEnd: 300,              // K
-    dropletRadius: 5.6,        // nm (soft harmonic spherical confinement)
+    dropletRadius: 5.8,        // nm (soft harmonic spherical confinement)
     dropletK: 18.0,            // kJ/(mol*nm^2)
+    carbonAttractionScale: 0.42, // compensates for higher 0.33 nm carbon cage density so adsorption stays reversible
     hardBoxRadius: 9.0,        // nm (safety clamp only)
     ljCutoff: 1.2,             // nm
     dielectric: 25.0,          // effective implicit-solvent dielectric for Dry MARTINI
@@ -124,6 +125,10 @@
   const PAIR_SOFT_R = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
   const PAIR_F_SOFT = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
   const PAIR_F_CUT = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
+  // Peptide-vs-dense-carbon-nanostructure tables (attractive pairs scaled by SIM.carbonAttractionScale)
+  const CARBON_EPS = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
+  const CARBON_F_SOFT = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
+  const CARBON_F_CUT = new Float64Array(NUM_BEAD_TYPES * NUM_BEAD_TYPES);
 
   (function buildPairTables() {
     for (let i = 0; i < NUM_BEAD_TYPES; i++) {
@@ -175,6 +180,12 @@
         PAIR_SOFT_R[idx] = rSoft;
         PAIR_F_SOFT[idx] = fSoft;
         PAIR_F_CUT[idx] = fCut;
+
+        // Dense carbon nanostructure pair scaling (steric WCA kept full; attractive wells scaled)
+        const cScale = isWca ? 1.0 : SIM.carbonAttractionScale;
+        CARBON_EPS[idx] = eps * cScale;
+        CARBON_F_CUT[idx] = fCut * cScale;
+        CARBON_F_SOFT[idx] = fSoft * cScale;
       }
     }
   })();
@@ -539,8 +550,9 @@
   // ─── Core MD Simulation Engine (Flat SoA TypedArrays) ───
 
   class MartiniSimulation {
-    constructor(seed) {
+    constructor(seed, nanostructure) {
       this.seed = (seed >>> 0) || 1;
+      this.nanostructure = nanostructure || null;
       this.rng = createRng(this.seed);
       this.cycle = 0;
       this.timePs = 0;
@@ -620,6 +632,12 @@
       this.occupiedCells = new Int32Array(0);
       this.cellVisited = new Uint8Array(this.numCells);
 
+      // Precomputed static cell linked-list for anchored carbon nanostructure
+      this.staticCellHead = new Int32Array(this.numCells);
+      this.staticBeadNext = new Int32Array(0);
+      this.staticBoundR = 0;
+      this._buildStaticGrid();
+
       // Box-Muller spare Gaussian
       this._hasSpareGauss = false;
       this._spareGauss = 0;
@@ -630,6 +648,7 @@
         clashes: 0,
         interContacts: 0,
         intraContacts: 0,
+        carbonContacts: 0,
         totalPairs: 0,
         kineticTempK: SIM.tempStart,
         potentialEnergy: 0
@@ -637,6 +656,38 @@
       this.computeMs = 0;
 
       this.reseed(this.seed);
+    }
+
+    _buildStaticGrid() {
+      this.staticCellHead.fill(-1);
+      const ns = this.nanostructure;
+      if (!ns || ns.nBeads === 0) {
+        this.staticBeadNext = new Int32Array(0);
+        this.staticBoundR = 0;
+        return;
+      }
+      const nS = ns.nBeads;
+      const pos = ns.pos;
+      this.staticBeadNext = new Int32Array(nS);
+      this.staticBoundR = ns.boundingRadius || 2.5;
+      const gDim = this.gridDim;
+      const gDim2 = gDim * gDim;
+      const gOff = this.gridOffset;
+      const invCell = 1.0 / SIM.cellSize;
+      const gMax = gDim - 2;
+
+      for (let i = 0; i < nS; i++) {
+        const i3 = i * 3;
+        let cx = Math.floor(pos[i3] * invCell) + gOff;
+        let cy = Math.floor(pos[i3 + 1] * invCell) + gOff;
+        let cz = Math.floor(pos[i3 + 2] * invCell) + gOff;
+        if (cx < 1) cx = 1; else if (cx > gMax) cx = gMax;
+        if (cy < 1) cy = 1; else if (cy > gMax) cy = gMax;
+        if (cz < 1) cz = 1; else if (cz > gMax) cz = gMax;
+        const cid = cx + cy * gDim + cz * gDim2;
+        this.staticBeadNext[i] = this.staticCellHead[cid];
+        this.staticCellHead[cid] = i;
+      }
     }
 
     gauss() {
@@ -687,12 +738,14 @@
         const ss = motif.ss;
         const resTypes = motif.resTypes;
 
-        // Sample well-separated initial chain center inside droplet
+        // Sample well-separated initial chain center inside droplet (and outside nanostructure)
         let center = [0, 0, 0];
-        const minSep2 = 2.5 * 2.5;
-        for (let attempt = 0; attempt < 100; attempt++) {
+        const minSep2 = 2.4 * 2.4;
+        const minRad = this.nanostructure ? Math.max(3.0, this.staticBoundR + 0.95) : 0.8;
+        const maxRad = this.nanostructure ? Math.max(minRad + 1.2, SIM.dropletRadius - 0.55) : SIM.initialSpread;
+        for (let attempt = 0; attempt < 120; attempt++) {
           const dir = randomUnitVec(rng);
-          const rad = randRange(rng, 0.8, SIM.initialSpread);
+          const rad = randRange(rng, minRad, maxRad);
           const cand = [dir[0] * rad, dir[1] * rad, dir[2] * rad];
           let ok = true;
           for (let c = 0; c < chainCenters.length; c++) {
@@ -863,6 +916,30 @@
         // 4. Place sidechain coordinates cleanly outward from backbone
         this._placeChainSidechains(beadsTmp, bbGlobalIdx, nRes, resTypes);
 
+        // If anchored nanostructure is present, ensure no bead of this chain starts inside the skull volume
+        if (this.nanostructure && typeof this.nanostructure.sdf === "function") {
+          const sdf = this.nanostructure.sdf;
+          const chainStart = bbGlobalIdx[0];
+          const chainEnd = beadsTmp.length;
+          let minD = 1e9;
+          for (let bi = chainStart; bi < chainEnd; bi++) {
+            const p = beadsTmp[bi].pos;
+            const d = sdf(p[0], p[1], p[2]);
+            if (d < minD) minD = d;
+          }
+          if (minD < 0.45) {
+            const push = 0.55 - minD;
+            const cLen = Math.hypot(center[0], center[1], center[2]) || 1;
+            const px = (center[0] / cLen) * push;
+            const py = (center[1] / cLen) * push;
+            const pz = (center[2] / cLen) * push;
+            for (let bi = chainStart; bi < chainEnd; bi++) {
+              const p = beadsTmp[bi].pos;
+              p[0] += px; p[1] += py; p[2] += pz;
+            }
+          }
+        }
+
         this.chains.push({
           id: fi,
           chainChar: CHAIN_IDS[fi % CHAIN_IDS.length],
@@ -1013,8 +1090,8 @@
       this.beadCell = new Int32Array(N);
       this.occupiedCells = new Int32Array(N);
 
-      // Center ensemble at origin
-      this._recenterCOM();
+      // Center ensemble at origin (only when no anchored nanostructure is fixed at origin)
+      if (!this.nanostructure) this._recenterCOM();
 
       // Run steepest-descent energy minimization to resolve any initial steric overlaps
       this.minimize(SIM.minimizationSteps);
@@ -1314,7 +1391,7 @@
         this.enforcePositionConstraints(SIM.constraintIters);
         stepSize = Math.min(0.02, stepSize * 1.03);
       }
-      this._recenterCOM();
+      if (!this.nanostructure) this._recenterCOM();
     }
 
     // ─── Zero-Allocation Force Computation ───
@@ -1559,6 +1636,94 @@
         cellVisited[occupiedCells[oi]] = 0;
       }
 
+      // 5c. Peptide interactions with anchored carbon nanostructure (precomputed static cell grid)
+      let carbonContacts = 0;
+      const ns = this.nanostructure;
+      if (ns && ns.nBeads > 0) {
+        const sPos = ns.pos;
+        const sType = ns.typeIdx;
+        const sHead = this.staticCellHead;
+        const sNext = this.staticBeadNext;
+        const boundCut = this.staticBoundR + SIM.ljCutoff;
+        const boundCut2 = boundCut * boundCut;
+        const cContact2 = 0.62 * 0.62;
+
+        for (let a = 0; a < N; a++) {
+          const a3 = a * 3;
+          const ax = pos[a3], ay = pos[a3 + 1], az = pos[a3 + 2];
+          if (ax * ax + ay * ay + az * az > boundCut2) continue;
+
+          const baseCid = beadCell[a];
+          const ta = typeIdx[a] * NUM_BEAD_TYPES;
+
+          for (let dz = -1; dz <= 1; dz++) {
+            const zOff = baseCid + dz * gDim2;
+            for (let dy = -1; dy <= 1; dy++) {
+              const yzOff = zOff + dy * gDim;
+              for (let dx = -1; dx <= 1; dx++) {
+                for (let sb = sHead[yzOff + dx]; sb !== -1; sb = sNext[sb]) {
+                  const s3 = sb * 3;
+                  const rx = sPos[s3] - ax;
+                  const ry = sPos[s3 + 1] - ay;
+                  const rz = sPos[s3 + 2] - az;
+                  const r2 = rx * rx + ry * ry + rz * rz;
+                  const pairIdx = ta + sType[sb];
+                  if (r2 >= PAIR_RCUT2[pairIdx]) continue;
+
+                  pairs++;
+                  if (r2 < cContact2) carbonContacts++;
+
+                  const r = Math.sqrt(r2);
+                  const invR = r > 1e-10 ? 1.0 / r : 1e10;
+                  const sigma = PAIR_SIGMA[pairIdx];
+                  const eps = CARBON_EPS[pairIdx];
+                  const rSoft = PAIR_SOFT_R[pairIdx];
+                  const fCut = CARBON_F_CUT[pairIdx];
+                  const rCutP = PAIR_RCUT[pairIdx];
+
+                  let fScalar;
+                  if (r < rSoft) {
+                    const fSoft = CARBON_F_SOFT[pairIdx];
+                    const drs = rSoft - r;
+                    fScalar = fSoft * (1.0 + 2.0 * drs / rSoft);
+                    if (computeEnergy) {
+                      const srS = sigma / rSoft;
+                      const srS2 = srS * srS;
+                      const srS6 = srS2 * srS2 * srS2;
+                      const uSoft = 4.0 * eps * (srS6 * srS6 - srS6);
+                      const srC = sigma / rCutP;
+                      const srC2 = srC * srC;
+                      const srC6 = srC2 * srC2 * srC2;
+                      const uCut = 4.0 * eps * (srC6 * srC6 - srC6);
+                      const uSfAtSoft = (uSoft - uCut) + (rSoft - rCutP) * fCut;
+                      potentialEnergy += uSfAtSoft + fSoft * drs + (fSoft / rSoft) * drs * drs;
+                    }
+                  } else {
+                    const sr = sigma * invR;
+                    const sr2 = sr * sr;
+                    const sr6 = sr2 * sr2 * sr2;
+                    const sr12 = sr6 * sr6;
+                    fScalar = 24.0 * eps * (2.0 * sr12 - sr6) * invR - fCut;
+                    if (computeEnergy) {
+                      const srC = sigma / rCutP;
+                      const srC2 = srC * srC;
+                      const srC6 = srC2 * srC2 * srC2;
+                      const uCut = 4.0 * eps * (srC6 * srC6 - srC6);
+                      potentialEnergy += (4.0 * eps * (sr12 - sr6) - uCut) + (r - rCutP) * fCut;
+                    }
+                  }
+
+                  const fOverR = fScalar * invR;
+                  force[a3] -= fOverR * rx;
+                  force[a3 + 1] -= fOverR * ry;
+                  force[a3 + 2] -= fOverR * rz;
+                }
+              }
+            }
+          }
+        }
+      }
+
       // 6. Soft spherical harmonic droplet boundary (replaces sticky cube walls)
       const rDrop = SIM.dropletRadius;
       const rDrop2 = rDrop * rDrop;
@@ -1597,6 +1762,7 @@
       this.lastMetrics.clashes = clashes;
       this.lastMetrics.interContacts = interContacts;
       this.lastMetrics.intraContacts = intraContacts;
+      this.lastMetrics.carbonContacts = carbonContacts;
       this.lastMetrics.totalPairs = pairs;
       if (computeEnergy) this.lastMetrics.potentialEnergy = potentialEnergy;
 
