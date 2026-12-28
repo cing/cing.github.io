@@ -30,7 +30,7 @@
     debyeKappa: 1.0,           // 1/nm (~100 mM physiological ionic strength)
     cellSize: 1.3,             // nm (>= ljCutoff)
     constraintIters: 8,
-    minimizationSteps: 80,
+    minimizationSteps: 120,
     maxForce: 25000,           // kJ/(mol*nm) safety cap
     maxSpeed: 5.0              // nm/ps safety cap (~25x thermal speed at 300K)
   };
@@ -738,27 +738,6 @@
         const ss = motif.ss;
         const resTypes = motif.resTypes;
 
-        // Sample well-separated initial chain center inside droplet (and outside nanostructure)
-        let center = [0, 0, 0];
-        const minSep2 = 2.4 * 2.4;
-        const minRad = this.nanostructure ? Math.max(3.0, this.staticBoundR + 0.95) : 0.8;
-        const maxRad = this.nanostructure ? Math.max(minRad + 1.2, SIM.dropletRadius - 0.55) : SIM.initialSpread;
-        for (let attempt = 0; attempt < 120; attempt++) {
-          const dir = randomUnitVec(rng);
-          const rad = randRange(rng, minRad, maxRad);
-          const cand = [dir[0] * rad, dir[1] * rad, dir[2] * rad];
-          let ok = true;
-          for (let c = 0; c < chainCenters.length; c++) {
-            const dx = cand[0] - chainCenters[c][0];
-            const dy = cand[1] - chainCenters[c][1];
-            const dz = cand[2] - chainCenters[c][2];
-            if (dx * dx + dy * dy + dz * dz < minSep2) { ok = false; break; }
-          }
-          center = cand;
-          if (ok) break;
-        }
-        chainCenters.push(center);
-
         const bbGlobalIdx = new Int32Array(nRes);
         const resBeadCounts = new Int32Array(nRes);
         const nResMax1 = Math.max(1, nRes - 1);
@@ -910,35 +889,16 @@
           }
         }
 
-        // 3. Place backbone coordinates using proper SS geometry (right-handed helices!)
-        this._placeChainBackbone(beadsTmp, bbGlobalIdx, nRes, ss, center);
+        // 3. Build local chain geometry at origin (right-handed helices + self-avoiding coils)
+        const chainStart = bbGlobalIdx[0];
+        this._placeChainBackbone(beadsTmp, bbGlobalIdx, nRes, ss, [0, 0, 0]);
 
         // 4. Place sidechain coordinates cleanly outward from backbone
         this._placeChainSidechains(beadsTmp, bbGlobalIdx, nRes, resTypes);
 
-        // If anchored nanostructure is present, ensure no bead of this chain starts inside the skull volume
-        if (this.nanostructure && typeof this.nanostructure.sdf === "function") {
-          const sdf = this.nanostructure.sdf;
-          const chainStart = bbGlobalIdx[0];
-          const chainEnd = beadsTmp.length;
-          let minD = 1e9;
-          for (let bi = chainStart; bi < chainEnd; bi++) {
-            const p = beadsTmp[bi].pos;
-            const d = sdf(p[0], p[1], p[2]);
-            if (d < minD) minD = d;
-          }
-          if (minD < 0.45) {
-            const push = 0.55 - minD;
-            const cLen = Math.hypot(center[0], center[1], center[2]) || 1;
-            const px = (center[0] / cLen) * push;
-            const py = (center[1] / cLen) * push;
-            const pz = (center[2] / cLen) * push;
-            for (let bi = chainStart; bi < chainEnd; bi++) {
-              const p = beadsTmp[bi].pos;
-              p[0] += px; p[1] += py; p[2] += pz;
-            }
-          }
-        }
+        // 5. Find a clash-free rigid-body pose outside the skull/glasses and clear of all prior chains
+        const placedCenter = this._placeChainClashFree(beadsTmp, chainStart, beadsTmp.length, chainCenters);
+        chainCenters.push(placedCenter);
 
         this.chains.push({
           id: fi,
@@ -1143,10 +1103,6 @@
 
         const bondLen = bbpPrev.bond.r0;
         const theta = bbpPrev.angle.theta0;
-        // Use secondary-structure dihedral (+ slight organic noise) so helices start right-handed
-        const dih = bbpDih.initDih !== null
-          ? bbpDih.initDih + randRange(rng, -0.22, 0.22)
-          : randRange(rng, -Math.PI, Math.PI);
 
         // b1 = prev2 - prev3, b2 = prev1 - prev2
         const b1x = prev2[0] - prev3[0], b1y = prev2[1] - prev3[1], b1z = prev2[2] - prev3[2];
@@ -1168,30 +1124,46 @@
         }
         nx /= nL; ny /= nL; nz /= nL;
 
-        // In-plane perpendicular m = n x u (points opposite to b1's perp component, so phi=0 cis points toward b1)
+        // In-plane perpendicular m = n x u
         const mx = ny * uz - nz * uy;
         const my = nz * ux - nx * uz;
         const mz = nx * uy - ny * ux;
 
-        // With b3 = cD*u + sD*(cP*m + sP*n):
-        //   n1 = b1 x b2 ~ +n
-        //   n2 = b2 x b3 ~ sD*(cP*(u x m) + sP*(u x n)) = sD*(cP*(-n) + sP*(m)) -> wait:
-        //   since m = n x u => u x m = u x (n x u) = +n, and u x n = -m!
-        //   So n2 ~ +sD*(cP*n - sP*m), n1.n2 = +sD*cP, u.(n1 x n2) = u.(n x (-sD*sP*m)) = +sD*sP!
-        //   Matches IUPAC phi = atan2(sin(phi), cos(phi)) exactly!
+        // With b3 = cD*u + sD*(cP*m + sP*n): matches IUPAC phi = atan2(sin(phi), cos(phi)) exactly.
+        // For flexible coil residues, sample candidate dihedrals to avoid self-clashing back onto earlier beads.
         const cD = Math.cos(Math.PI - theta);
         const sD = Math.sin(Math.PI - theta);
-        const cP = Math.cos(dih);
-        const sP = Math.sin(dih);
+        const nTries = bbpDih.initDih !== null ? 1 : 16;
+        let bestX = prev1[0], bestY = prev1[1], bestZ = prev1[2];
+        let bestClear2 = -1;
 
-        const dx = cD * ux + sD * (cP * mx + sP * nx);
-        const dy = cD * uy + sD * (cP * my + sP * ny);
-        const dz = cD * uz + sD * (cP * mz + sP * nz);
+        for (let t = 0; t < nTries; t++) {
+          const dih = bbpDih.initDih !== null
+            ? bbpDih.initDih + randRange(rng, -0.22, 0.22)
+            : randRange(rng, -Math.PI, Math.PI);
+          const cP = Math.cos(dih);
+          const sP = Math.sin(dih);
+          const cx = prev1[0] + (cD * ux + sD * (cP * mx + sP * nx)) * bondLen;
+          const cy = prev1[1] + (cD * uy + sD * (cP * my + sP * ny)) * bondLen;
+          const cz = prev1[2] + (cD * uz + sD * (cP * mz + sP * nz)) * bondLen;
+
+          let minD2 = 1e9;
+          for (let prev = 0; prev <= r - 2; prev++) {
+            const pp = beadsTmp[bbGlobalIdx[prev]].pos;
+            const d2 = (cx - pp[0]) * (cx - pp[0]) + (cy - pp[1]) * (cy - pp[1]) + (cz - pp[2]) * (cz - pp[2]);
+            if (d2 < minD2) minD2 = d2;
+          }
+          if (minD2 > bestClear2) {
+            bestClear2 = minD2;
+            bestX = cx; bestY = cy; bestZ = cz;
+          }
+          if (minD2 >= 0.54 * 0.54) break;
+        }
 
         const pos = beadsTmp[bbGlobalIdx[r]].pos;
-        pos[0] = prev1[0] + dx * bondLen;
-        pos[1] = prev1[1] + dy * bondLen;
-        pos[2] = prev1[2] + dz * bondLen;
+        pos[0] = bestX;
+        pos[1] = bestY;
+        pos[2] = bestZ;
       }
 
       // Shift chain so its midpoint is at `center`
@@ -1316,6 +1288,130 @@
         }
         void rng;
       }
+    }
+
+    // Place a newly built local chain (centered at origin) into a clash-free 3D rigid pose
+    // clear of both the anchored nanostructure (skull + glasses) and all previously placed chains.
+    _placeChainClashFree(beadsTmp, chainStart, chainEnd, existingCenters) {
+      const rng = this.rng;
+      const count = chainEnd - chainStart;
+      if (count <= 0) return [0, 0, 0];
+
+      // Store local coordinates centered at chain COM
+      let cx = 0, cy = 0, cz = 0;
+      for (let i = chainStart; i < chainEnd; i++) {
+        cx += beadsTmp[i].pos[0]; cy += beadsTmp[i].pos[1]; cz += beadsTmp[i].pos[2];
+      }
+      cx /= count; cy /= count; cz /= count;
+      const local = new Float64Array(count * 3);
+      for (let i = 0; i < count; i++) {
+        const p = beadsTmp[chainStart + i].pos;
+        local[i * 3] = p[0] - cx;
+        local[i * 3 + 1] = p[1] - cy;
+        local[i * 3 + 2] = p[2] - cz;
+      }
+
+      const ns = this.nanostructure;
+      const hasNs = !!(ns && ns.nBeads > 0);
+      const nsPos = hasNs ? ns.pos : null;
+      const nsN = hasNs ? ns.nBeads : 0;
+      const nsSdf = (hasNs && typeof ns.sdf === "function") ? ns.sdf : null;
+
+      const minPepClear2 = 0.62 * 0.62;
+      const minSkullClear2 = 0.58 * 0.58;
+      const minSdfClear = 0.55;
+      const minRad = hasNs ? Math.max(3.1, this.staticBoundR + 1.05) : 0.6;
+      const maxRad = hasNs ? Math.max(minRad + 1.4, SIM.dropletRadius - 0.35) : SIM.initialSpread;
+
+      let bestMargin = -1e9;
+      let bestCoords = new Float64Array(count * 3);
+      let bestCenter = [0, 0, 0];
+      const trialCoords = new Float64Array(count * 3);
+
+      for (let attempt = 0; attempt < 160; attempt++) {
+        // Sample random 3D orthonormal rotation frame (u, v, w)
+        const uxv = randomUnitVec(rng);
+        let vx = rng() * 2 - 1, vy = rng() * 2 - 1, vz = rng() * 2 - 1;
+        const dotUV = vx * uxv[0] + vy * uxv[1] + vz * uxv[2];
+        vx -= dotUV * uxv[0]; vy -= dotUV * uxv[1]; vz -= dotUV * uxv[2];
+        let vL = Math.hypot(vx, vy, vz);
+        if (vL < 1e-6) { vx = -uxv[1]; vy = uxv[0]; vz = 0; vL = Math.hypot(vx, vy, vz) || 1; }
+        vx /= vL; vy /= vL; vz /= vL;
+        const wx = uxv[1] * vz - uxv[2] * vy;
+        const wy = uxv[2] * vx - uxv[0] * vz;
+        const wz = uxv[0] * vy - uxv[1] * vx;
+
+        // Sample candidate chain center (expand search radius slightly if early attempts are crowded)
+        const dir = randomUnitVec(rng);
+        const expand = attempt > 80 ? 0.6 : 0.0;
+        const rad = randRange(rng, minRad, maxRad + expand);
+        const tx = dir[0] * rad, ty = dir[1] * rad, tz = dir[2] * rad;
+
+        // Evaluate minimum clearance across every bead of this chain
+        let minMargin = 1e9;
+        let failedFast = false;
+
+        for (let i = 0; i < count; i++) {
+          const lx = local[i * 3], ly = local[i * 3 + 1], lz = local[i * 3 + 2];
+          const px = tx + uxv[0] * lx + vx * ly + wx * lz;
+          const py = ty + uxv[1] * lx + vy * ly + wy * lz;
+          const pz = tz + uxv[2] * lx + vz * ly + wz * lz;
+          trialCoords[i * 3] = px;
+          trialCoords[i * 3 + 1] = py;
+          trialCoords[i * 3 + 2] = pz;
+
+          // 1. Check skull interior SDF clearance
+          if (nsSdf) {
+            const sd = nsSdf(px, py, pz) - minSdfClear;
+            if (sd < minMargin) minMargin = sd;
+            if (sd < bestMargin) { failedFast = true; break; }
+          }
+
+          // 2. Check all static skull + green glasses beads
+          if (hasNs) {
+            for (let s = 0; s < nsN; s++) {
+              const s3 = s * 3;
+              const dx = px - nsPos[s3], dy = py - nsPos[s3 + 1], dz = pz - nsPos[s3 + 2];
+              const d2 = dx * dx + dy * dy + dz * dz;
+              if (d2 < minSkullClear2) {
+                const m = Math.sqrt(d2) - 0.58;
+                if (m < minMargin) minMargin = m;
+                if (minMargin < bestMargin) { failedFast = true; break; }
+              }
+            }
+            if (failedFast) break;
+          }
+
+          // 3. Check all previously placed peptide beads
+          for (let j = 0; j < chainStart; j++) {
+            const op = beadsTmp[j].pos;
+            const dx = px - op[0], dy = py - op[1], dz = pz - op[2];
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < minPepClear2) {
+              const m = Math.sqrt(d2) - 0.62;
+              if (m < minMargin) minMargin = m;
+              if (minMargin < bestMargin) { failedFast = true; break; }
+            }
+          }
+          if (failedFast) break;
+        }
+
+        if (!failedFast && minMargin > bestMargin) {
+          bestMargin = minMargin;
+          bestCoords.set(trialCoords);
+          bestCenter[0] = tx; bestCenter[1] = ty; bestCenter[2] = tz;
+          if (bestMargin >= 0) break; // Strictly clash-free pose found!
+        }
+      }
+
+      for (let i = 0; i < count; i++) {
+        const p = beadsTmp[chainStart + i].pos;
+        p[0] = bestCoords[i * 3];
+        p[1] = bestCoords[i * 3 + 1];
+        p[2] = bestCoords[i * 3 + 2];
+      }
+      void existingCenters;
+      return bestCenter;
     }
 
     _recenterCOM() {
